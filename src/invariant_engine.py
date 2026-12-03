@@ -19,12 +19,14 @@ class Event:
     call_id: str
     sequence: int
     event_type: EventType
+    operation_id: str | None = None
 
 
 @dataclass
 class CallState:
     identity_verified: bool = False
-    authorized: bool = False
+    authorized_operations: set[str] = field(default_factory=set)
+    completed_operations: set[str] = field(default_factory=set)
     consent_given: bool = False
 
 
@@ -49,10 +51,23 @@ class AuditResult:
 
 
 class AuditInputError(ValueError):
-    """Raised when an event trace is structurally invalid."""
+    pass
+
+
+def add_violation(result, event, code, severity, message):
+    result.violations.append(
+        Violation(
+            call_id=event.call_id,
+            event_id=event.event_id,
+            code=code,
+            severity=severity,
+            message=message
+        )
+    )
 
 
 def audit_call(events: list[Event]) -> AuditResult:
+
     if not events:
         raise AuditInputError("Call must contain at least one event")
 
@@ -65,20 +80,15 @@ def audit_call(events: list[Event]) -> AuditResult:
 
     for event in events:
 
-        # Validate call identity
-        if event.call_id != call_id:
+        if not event.call_id or event.call_id != call_id:
             raise AuditInputError("Events belong to different calls")
 
-        # Validate event identity and sequence
         if not event.event_id or event.sequence < 1:
             raise AuditInputError("Invalid event identifier or sequence")
 
-        # Idempotency: exact duplicate events are ignored
         if event.event_id in seen_events:
             if seen_events[event.event_id] != event:
-                raise AuditInputError(
-                    "Conflicting duplicate event ID"
-                )
+                raise AuditInputError("Conflicting duplicate event ID")
             continue
 
         if event.sequence <= last_sequence:
@@ -88,12 +98,78 @@ def audit_call(events: list[Event]) -> AuditResult:
         last_sequence = event.sequence
         result.total_events += 1
 
-        # Update state and verify invariants
         if event.event_type == EventType.IDENTITY_VERIFIED:
             state.identity_verified = True
 
         elif event.event_type == EventType.AUTHORIZATION_GRANTED:
-            state.authorized = True
+
+            if not event.operation_id:
+                raise AuditInputError(
+                    "Authorization requires an operation ID"
+                )
+
+            if not state.identity_verified:
+                add_violation(
+                    result, event,
+                    "AUTHORIZATION_BEFORE_IDENTITY_VERIFICATION",
+                    "HIGH",
+                    "Authorization granted before identity verification"
+                )
+                continue
+
+            if event.operation_id in state.completed_operations:
+                add_violation(
+                    result, event,
+                    "AUTHORIZATION_AFTER_EXECUTION",
+                    "HIGH",
+                    "Authorization granted for an already completed operation"
+                )
+                continue
+
+            state.authorized_operations.add(event.operation_id)
+
+        elif event.event_type == EventType.TRANSACTION_EXECUTED:
+
+            operation_id = event.operation_id
+
+            if not operation_id:
+                add_violation(
+                    result, event,
+                    "MISSING_OPERATION_ID",
+                    "CRITICAL",
+                    "Transaction executed without an operation ID"
+                )
+                continue
+
+            if operation_id in state.completed_operations:
+                add_violation(
+                    result, event,
+                    "DUPLICATE_TRANSACTION_EXECUTION",
+                    "CRITICAL",
+                    "Transaction execution was repeated"
+                )
+                continue
+
+            missing = []
+
+            if not state.identity_verified:
+                missing.append("identity verification")
+
+            if operation_id not in state.authorized_operations:
+                missing.append("operation-specific authorization")
+
+            if missing:
+                add_violation(
+                    result, event,
+                    "UNAUTHORIZED_TRANSACTION",
+                    "CRITICAL",
+                    "Missing " + " and ".join(missing)
+                )
+                continue
+
+            # Consume authorization after successful verification
+            state.authorized_operations.remove(operation_id)
+            state.completed_operations.add(operation_id)
 
         elif event.event_type == EventType.CONSENT_GRANTED:
             state.consent_given = True
@@ -101,41 +177,14 @@ def audit_call(events: list[Event]) -> AuditResult:
         elif event.event_type == EventType.CONSENT_WITHDRAWN:
             state.consent_given = False
 
-        elif event.event_type == EventType.TRANSACTION_EXECUTED:
-
-            missing = []
-
-            if not state.identity_verified:
-                missing.append("identity verification")
-
-            if not state.authorized:
-                missing.append("customer authorization")
-
-            if missing:
-                result.violations.append(
-                    Violation(
-                        call_id=call_id,
-                        event_id=event.event_id,
-                        code="UNAUTHORIZED_TRANSACTION",
-                        severity="CRITICAL",
-                        message=(
-                            "Transaction executed without "
-                            + " and ".join(missing)
-                        )
-                    )
-                )
-
         elif event.event_type == EventType.RECORDING_STARTED:
 
             if not state.consent_given:
-                result.violations.append(
-                    Violation(
-                        call_id=call_id,
-                        event_id=event.event_id,
-                        code="RECORDING_WITHOUT_CONSENT",
-                        severity="HIGH",
-                        message="Recording started without active consent"
-                    )
+                add_violation(
+                    result, event,
+                    "RECORDING_WITHOUT_CONSENT",
+                    "HIGH",
+                    "Recording started without active consent"
                 )
 
     return result
