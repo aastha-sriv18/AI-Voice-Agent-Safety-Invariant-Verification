@@ -1,0 +1,12 @@
+{
+  "policies": [
+    {
+      "policy_id": "POL003",
+      "name": "Human Escalation Required",
+      "enabled": true,
+      "trigger_event": "ESCALATION_REQUIRED",
+      "required_event": "HUMAN_ESCALATION",
+      "severity": "HIGH"
+    }
+  ]
+}
